@@ -166,6 +166,40 @@ def strip_images(payload: dict) -> tuple[dict, int]:
 _MODEL_FIELD_RE = re.compile(rb'"model"\s*:\s*"(?:[^"\\]|\\.)*"')
 
 
+def _normalize_chat_sse(line: bytes) -> bytes:
+    """Normalize empty compatibility placeholders; never invent a successful end."""
+    if not line.startswith(b"data:") or not line[5:].lstrip().startswith(b"{"):
+        return line
+    try:
+        obj = json.loads(line[5:])
+    except (ValueError, RecursionError):
+        return line
+    if not isinstance(obj, dict) or "error" in obj or not isinstance(obj.get("choices"), list):
+        return line
+    changed = False
+    for choice in obj["choices"]:
+        if not isinstance(choice, dict):
+            continue
+        if choice.get("finish_reason") == "":
+            choice["finish_reason"] = None
+            changed = True
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        if delta.get("refusal") == "":
+            delta["refusal"] = None
+            changed = True
+        if delta.get("function_call") == {"name": "", "arguments": ""}:
+            delta["function_call"] = None
+            changed = True
+    if not changed:
+        return line
+    try:
+        return b"data: " + json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except (ValueError, RecursionError):
+        return line
+
+
 def _sse_stream(resp, show_model: str) -> Iterator[bytes]:
     """流式透传，但把每个 SSE 块 JSON 的 model 字段改写为客户端请求的模型名。
 
@@ -185,7 +219,7 @@ def _sse_stream(resp, show_model: str) -> Iterator[bytes]:
         line = raw if isinstance(raw, bytes) else str(raw).encode("utf-8")
         if line.startswith(b"data:") and b'"model"' in line:
             line = _MODEL_FIELD_RE.sub(lambda _: want, line, count=1)
-        yield line + b"\n\n"
+        yield _normalize_chat_sse(line) + b"\n\n"
 
 
 def _sse_aggregate(resp, route_model: str) -> dict:

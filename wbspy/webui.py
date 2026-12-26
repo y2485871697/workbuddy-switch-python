@@ -39,7 +39,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .automation import run_all, poll_worker
+from .automation import run_all, poll_worker, running
 from ._version import __version__
 from .channels import CHANNELS, WELFARE, get_channel, methods_of, welfare_group
 from .document import parse_auth
@@ -615,6 +615,7 @@ def create_web_app(pool: AccountPool, api_key: str = "", port: int | None = None
 
     # -- 自动化 ---------------------------------------------------------------
 
+    auto_gate = threading.Lock()
     app.state.auto_running = False
     # auto_log / auto_total 已在 gateway.create_app 初始化（网关日志与自动化共用）
     app.state.auto_thread = None
@@ -683,23 +684,28 @@ def create_web_app(pool: AccountPool, api_key: str = "", port: int | None = None
 
     @app.post("/api/automation/run")
     def automation_run():
-        if app.state.auto_running:
-            return _err("上一轮自动化仍在运行")
         accounts = load_accounts()
         if not accounts:
             return _err("账号库为空，请先登录", 400)
+        if running() or not auto_gate.acquire(blocking=False):
+            return _err("上一轮自动化仍在运行")
         app.state.auto_running = True
-        app.state.auto_log = []
 
         def worker():
             try:
-                run_all(accounts, _log)
+                run_all(accounts, _log, source="manual")
             except Exception as exc:
-                _log(f"异常：{exc}")
+                _log(f"自动化未完成：{exc}")
             finally:
                 app.state.auto_running = False
+                auto_gate.release()
 
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            app.state.auto_running = False
+            auto_gate.release()
+            raise
         return _ok({"started": True})
 
     def _restart_poll() -> None:
@@ -1065,6 +1071,7 @@ def create_web_app(pool: AccountPool, api_key: str = "", port: int | None = None
                              if r.get("summary") and not r["summary"].get("skip"))
                     history.append({
                         "at": entry.get("at"),
+                        "source": entry.get("source", "unknown"),
                         "accounts": len(entry.get("results", [])),
                         "ok": ok,
                         "results": [{"label": r.get("label"), "summary": r.get("summary")}
@@ -1072,7 +1079,8 @@ def create_web_app(pool: AccountPool, api_key: str = "", port: int | None = None
                     })
         except Exception:
             history = []
-        return _ok({"running": app.state.auto_running,
+        return _ok({"running": app.state.auto_running or running(),
+                    "scheduler_alive": bool(app.state.auto_thread and app.state.auto_thread.is_alive()),
                     "log": app.state.auto_log[-60:], "history": history,
                     "enabled": enabled,
                     "mode": (auto.get("mode") or "interval"),
@@ -1154,17 +1162,19 @@ def create_web_app(pool: AccountPool, api_key: str = "", port: int | None = None
                 st["alive"] += 1
                 rec = cache.get(d.uid)
                 total = rec.get("total") if isinstance(rec, dict) else None
-                if thr > 0 and isinstance(total, (int, float)) and total < thr:
+                if (gw.get("distribution") == "priority" and thr > 0
+                        and isinstance(total, (int, float)) and not isinstance(total, bool)
+                        and total < thr):
                     # 渠道没有 checkin 能力（如国际版 workbuddy，后端无签到
                     # 接口）→ 积分只能消耗不能自动补，「去领取」是误导
                     can_checkin = "checkin" in (d.capabilities or ())
                     alerts.append({
                         "level": "warn",
-                        "title": f"「{d.label()}」积分 {int(total)} 低于降级阈值 {int(thr)}",
+                        "title": f"「{d.label()}」积分 {total:g} 低于降级阈值 {thr:g}",
                         "action": ("到「积分自动化」页领取额度，或在账号池页调低阈值"
                                    if can_checkin else
                                    "该渠道无签到接口，积分无法自动补给——"
-                                   "建议在账号池页调低该号阈值，用完即止"),
+                                   "可在账号池页调整降级阈值"),
                         "tab": "auto" if can_checkin else "accounts"})
         for lane, st in lanes.items():
             if st["total"] and not st["alive"]:
@@ -1443,21 +1453,19 @@ def create_web_app(pool: AccountPool, api_key: str = "", port: int | None = None
 
         if "priority_threshold" in body:
             try:
-                thr = pool.set_priority_threshold(body.get("priority_threshold"))
+                thr = pool.set_priority_threshold(body.get("priority_threshold"), config=cfg)
             except ValueError as exc:
                 raise HTTPException(400, str(exc))
             result["priority_threshold"] = thr
-            _log(f"积分降级阈值：{thr:g}（priority 策略热生效）"
-                 + ("，已关闭积分感知" if thr <= 0 else "") + "。")
+
 
         if "credits_floor" in body:
             try:
-                floor = pool.set_credits_floor(body.get("credits_floor"))
+                floor = pool.set_credits_floor(body.get("credits_floor"), config=cfg)
             except ValueError as exc:
                 raise HTTPException(400, str(exc))
             result["credits_floor"] = floor
-            _log(f"积分停用阈值：{floor:g}（硬闸门热生效，余额 ≤ 该值的账号"
-                 "任何策略都不再路由）。")
+
 
         if "enabled" in body:
             enabled = bool(body.get("enabled"))
@@ -1531,6 +1539,12 @@ def create_web_app(pool: AccountPool, api_key: str = "", port: int | None = None
                  + ("，重启服务后生效。" if new_port != cur else "（与当前端口相同）。"))
 
         save_config(cfg)
+        if "priority_threshold" in body:
+            _log(f"积分降级阈值：{thr:g}（priority 策略热生效）"
+                 + ("，已关闭积分感知" if thr <= 0 else "") + "。")
+        if "credits_floor" in body:
+            _log(f"积分停用阈值：{floor:g}（硬闸门热生效，余额 ≤ 该值的账号"
+                 "任何策略都不再路由）。")
         return _ok(result)
 
     return app

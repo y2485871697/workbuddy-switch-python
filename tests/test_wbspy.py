@@ -1900,19 +1900,21 @@ class TestCheckinPoller(unittest.TestCase):
 
     def test_poll_round_full_once_per_day(self):
         """每天首轮全量托管，同日其余轮只做签到兜底。"""
-        from unittest.mock import patch
+        import threading
         from wbspy import automation
         docs = [self._doc("p6")]
-        calls = []
-        with patch.object(automation, "run_all", lambda a, l: calls.append("full")), \
-             patch.object(automation, "checkin_sweep",
-                          lambda a, l: calls.append("sweep")):
-            day = automation._poll_round(docs, None, log=lambda *_: None)
-            self.assertEqual(calls, ["full"])            # 首轮：全量
-            self.assertEqual(day, automation.time.strftime("%Y-%m-%d"))
-            day2 = automation._poll_round(docs, day, log=lambda *_: None)
-            self.assertEqual(calls, ["full", "sweep"])   # 同日第二轮：只 sweep
-            self.assertEqual(day2, day)
+        stop = threading.Event()
+        day = automation._day()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(automation, "HISTORY_PATH", Path(tmp) / "history.json"),
+              patch.object(automation, "_run_locked", return_value={"p6": {"checkin": "ok"}}) as full,
+              patch.object(automation, "checkin_sweep") as sweep):
+            automation._dispatch(docs, day, print, stop, interval=True)
+            full.assert_called_once_with(docs, print, "scheduled")
+            sweep.assert_not_called()
+            automation._dispatch(docs, day, print, stop, interval=True)
+            full.assert_called_once()
+            sweep.assert_called_once_with(docs, print)
 
 
 class TestAutomationToggle(unittest.TestCase):
@@ -3279,9 +3281,14 @@ class TestPriorityOrderApi(unittest.TestCase):
         c = TestClient(create_web_app(pool, api_key=""), raise_server_exceptions=True)
         cfg = {"gateway": {}}
         from wbspy import store
-        with patch.object(store, "load_config", side_effect=lambda: {**cfg}), \
-             patch.object(store, "save_config", side_effect=lambda c: cfg.update(c)):
-            r = c.post("/api/settings/gateway", json={"priority_threshold": 200})
+        from copy import deepcopy
+        with (patch.object(store, "load_config", side_effect=lambda: deepcopy(cfg)),
+              patch.object(store, "save_config", side_effect=lambda c: cfg.update(deepcopy(c))),
+              patch("wbspy.webui.load_config", store.load_config),
+              patch("wbspy.webui.save_config", store.save_config)):
+            r = c.post("/api/settings/gateway", json={"priority_threshold": 200, "credits_floor": 85})
+            self.assertEqual(c.get("/api/settings/gateway").json()["data"]["credits_floor"], 85)
+            self.assertEqual(store.save_config.call_count, 1)
             if r.status_code != 200:
                 logs = list(getattr(c.app.state, "auto_log", []))[-5:]
                 raise AssertionError(f"POST 500 响应体: {r.text[:200]}；app 日志: {logs}")
@@ -4021,10 +4028,19 @@ class TestHealthPanel(unittest.TestCase):
         self.assertEqual(len(warn), 1)
         self.assertIn("自动续期", warn[0]["action"])
 
+    def test_low_credits_without_priority_does_not_warn(self):
+        pool = self._pool(1)
+        docs = list(pool.documents.values())
+        for mode in ("balanced", "round-robin", None):
+            with self.subTest(mode=mode):
+                out = self._get(pool, docs, distribution=mode, priority_threshold=100,
+                                credits_cache={docs[0].uid: {"total": 85}})
+                self.assertEqual(out["alerts"], [])
+
     def test_low_credits_below_threshold_warns(self):
         pool = self._pool(1)
         docs = list(pool.documents.values())
-        out = self._get(pool, docs, priority_threshold=100,
+        out = self._get(pool, docs, distribution="priority", priority_threshold=100,
                         credits_cache={docs[0].uid: {"total": 42, "at": 1}})
         self.assertEqual(len(out["alerts"]), 1)
         self.assertIn("低于降级阈值 100", out["alerts"][0]["title"])
@@ -4037,7 +4053,7 @@ class TestHealthPanel(unittest.TestCase):
         docs = list(pool.documents.values())
         for d in docs[:2]:
             pool.dead_until[_key(d)] = 9e12            # 两号标死
-        out = self._get(pool, docs, priority_threshold=100,
+        out = self._get(pool, docs, distribution="priority", priority_threshold=100,
                         credits_cache={docs[2].uid: {"total": 10, "at": 1}})  # 活号低积分
         levels = [a["level"] for a in out["alerts"]]
         self.assertEqual(levels[-1], "warn")            # warn 殿后
@@ -4316,7 +4332,7 @@ class TestHealthAlertText(unittest.TestCase):
                           "auth": {"accessToken": "t", "domain": domain}})
         with tempfile.TemporaryDirectory() as tmp:
             with patch("wbspy.webui.load_config",
-                       lambda: {"gateway": {"priority_threshold": 100,
+                       lambda: {"gateway": {"distribution": "priority", "priority_threshold": 100,
                                             "credits_cache": {"u1": {"total": 25}}}}), \
                  patch("wbspy.webui.load_accounts", return_value=[doc]):
                 c = TestClient(create_web_app(AccountPool([]), api_key=""))
@@ -8727,19 +8743,21 @@ class TestCheckinPoller(unittest.TestCase):
 
     def test_poll_round_full_once_per_day(self):
         """每天首轮全量托管，同日其余轮只做签到兜底。"""
-        from unittest.mock import patch
+        import threading
         from wbspy import automation
         docs = [self._doc("p6")]
-        calls = []
-        with patch.object(automation, "run_all", lambda a, l: calls.append("full")), \
-             patch.object(automation, "checkin_sweep",
-                          lambda a, l: calls.append("sweep")):
-            day = automation._poll_round(docs, None, log=lambda *_: None)
-            self.assertEqual(calls, ["full"])            # 首轮：全量
-            self.assertEqual(day, automation.time.strftime("%Y-%m-%d"))
-            day2 = automation._poll_round(docs, day, log=lambda *_: None)
-            self.assertEqual(calls, ["full", "sweep"])   # 同日第二轮：只 sweep
-            self.assertEqual(day2, day)
+        stop = threading.Event()
+        day = automation._day()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(automation, "HISTORY_PATH", Path(tmp) / "history.json"),
+              patch.object(automation, "_run_locked", return_value={"p6": {"checkin": "ok"}}) as full,
+              patch.object(automation, "checkin_sweep") as sweep):
+            automation._dispatch(docs, day, print, stop, interval=True)
+            full.assert_called_once_with(docs, print, "scheduled")
+            sweep.assert_not_called()
+            automation._dispatch(docs, day, print, stop, interval=True)
+            full.assert_called_once()
+            sweep.assert_called_once_with(docs, print)
 
 
 class TestAutomationToggle(unittest.TestCase):
@@ -10106,9 +10124,14 @@ class TestPriorityOrderApi(unittest.TestCase):
         c = TestClient(create_web_app(pool, api_key=""), raise_server_exceptions=True)
         cfg = {"gateway": {}}
         from wbspy import store
-        with patch.object(store, "load_config", side_effect=lambda: {**cfg}), \
-             patch.object(store, "save_config", side_effect=lambda c: cfg.update(c)):
-            r = c.post("/api/settings/gateway", json={"priority_threshold": 200})
+        from copy import deepcopy
+        with (patch.object(store, "load_config", side_effect=lambda: deepcopy(cfg)),
+              patch.object(store, "save_config", side_effect=lambda c: cfg.update(deepcopy(c))),
+              patch("wbspy.webui.load_config", store.load_config),
+              patch("wbspy.webui.save_config", store.save_config)):
+            r = c.post("/api/settings/gateway", json={"priority_threshold": 200, "credits_floor": 85})
+            self.assertEqual(c.get("/api/settings/gateway").json()["data"]["credits_floor"], 85)
+            self.assertEqual(store.save_config.call_count, 1)
             if r.status_code != 200:
                 logs = list(getattr(c.app.state, "auto_log", []))[-5:]
                 raise AssertionError(f"POST 500 响应体: {r.text[:200]}；app 日志: {logs}")
@@ -10848,10 +10871,19 @@ class TestHealthPanel(unittest.TestCase):
         self.assertEqual(len(warn), 1)
         self.assertIn("自动续期", warn[0]["action"])
 
+    def test_low_credits_without_priority_does_not_warn(self):
+        pool = self._pool(1)
+        docs = list(pool.documents.values())
+        for mode in ("balanced", "round-robin", None):
+            with self.subTest(mode=mode):
+                out = self._get(pool, docs, distribution=mode, priority_threshold=100,
+                                credits_cache={docs[0].uid: {"total": 85}})
+                self.assertEqual(out["alerts"], [])
+
     def test_low_credits_below_threshold_warns(self):
         pool = self._pool(1)
         docs = list(pool.documents.values())
-        out = self._get(pool, docs, priority_threshold=100,
+        out = self._get(pool, docs, distribution="priority", priority_threshold=100,
                         credits_cache={docs[0].uid: {"total": 42, "at": 1}})
         self.assertEqual(len(out["alerts"]), 1)
         self.assertIn("低于降级阈值 100", out["alerts"][0]["title"])
@@ -10864,7 +10896,7 @@ class TestHealthPanel(unittest.TestCase):
         docs = list(pool.documents.values())
         for d in docs[:2]:
             pool.dead_until[_key(d)] = 9e12            # 两号标死
-        out = self._get(pool, docs, priority_threshold=100,
+        out = self._get(pool, docs, distribution="priority", priority_threshold=100,
                         credits_cache={docs[2].uid: {"total": 10, "at": 1}})  # 活号低积分
         levels = [a["level"] for a in out["alerts"]]
         self.assertEqual(levels[-1], "warn")            # warn 殿后
@@ -11143,7 +11175,7 @@ class TestHealthAlertText(unittest.TestCase):
                           "auth": {"accessToken": "t", "domain": domain}})
         with tempfile.TemporaryDirectory() as tmp:
             with patch("wbspy.webui.load_config",
-                       lambda: {"gateway": {"priority_threshold": 100,
+                       lambda: {"gateway": {"distribution": "priority", "priority_threshold": 100,
                                             "credits_cache": {"u1": {"total": 25}}}}), \
                  patch("wbspy.webui.load_accounts", return_value=[doc]):
                 c = TestClient(create_web_app(AccountPool([]), api_key=""))

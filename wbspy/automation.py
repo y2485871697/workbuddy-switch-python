@@ -20,6 +20,10 @@ webhook（automation.notify_url，POST JSON）。
 from __future__ import annotations
 
 import datetime as _dt
+import os
+import tempfile
+import threading
+from contextlib import contextmanager
 import json
 import time
 import urllib.request
@@ -174,24 +178,85 @@ def run_once(doc: Document, log: Callable[[str], None] = print) -> dict:
     return summary
 
 
-def run_all(documents: list[Document], log: Callable[[str], None] = print) -> dict[str, dict]:
-    out: dict[str, dict] = {}
-    lines: list[str] = []
+_BUSY = threading.Lock()
+_SOURCES = {"manual": "手动", "scheduled": "自动", "retry": "自动补签", "other": "其他入口"}
 
-    def _log(msg: str) -> None:
+
+class AutomationBusy(Exception):
+    pass
+
+
+def running():
+    return _BUSY.locked()
+
+
+@contextmanager
+def exclusive():
+    # The in-process lock also exposes mobile runs to the Web status endpoint.
+    if not _BUSY.acquire(blocking=False):
+        raise AutomationBusy("上一轮自动化仍在运行")
+    try:
+        HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with HISTORY_PATH.with_suffix('.lock').open('a') as fp:
+            if os.name == 'posix':
+                import fcntl
+                try:
+                    fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise AutomationBusy("另一个进程正在运行自动化") from None
+            yield
+    finally:
+        _BUSY.release()
+
+
+def _write_json(path, data):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.wbspy-auto-')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fp:
+            json.dump(data, fp, ensure_ascii=False, indent=1)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def run_all(documents: list[Document], log: Callable[[str], None] = print, *, source="other") -> dict[str, dict]:
+    with exclusive():
+        return _run_locked(documents, log, source)
+
+
+def _run_locked(documents, log, source):
+    out, lines = {}, []
+    def _log(msg):
         lines.append(f"{time.strftime('%H:%M:%S')}  {msg}")
         log(msg)
-
     if not documents:
-        # 空池直接跳过：不跑、不推送、不留「0/0 完成」的历史条目
-        # （免得日志里像跑过一轮，实际什么都没做）
-        _log("账号池为空，本轮签到跳过")
+        _log("账号池为空，本轮跳过")
         return out
-
+    _log(f"【{_SOURCES[source]}】{time.strftime('%Y-%m-%d')} · " +
+         ("只复查失败的签到" if source == "retry" else "完整自动化开始"))
     for doc in documents:
-        out[doc.uid] = run_once(doc, _log)
-    _notify(out, _log)
-    _append_history(out, lines, documents)
+        if doc.uid in out:
+            continue
+        try:
+            if source == 'retry':
+                # checkin_sweep queries upstream before any write; never replay other rewards.
+                r = checkin_sweep([doc], _log)
+                out[doc.uid] = {"checkin": r.get(doc.uid, "今日已签")}
+            else:
+                out[doc.uid] = run_once(doc, _log)
+        except Exception as exc:
+            out[doc.uid] = {"error": "失败：" + type(exc).__name__}
+            _log(f"账号执行异常：{type(exc).__name__}，继续下一账号。")
+    _log(f"【{_SOURCES[source]}】本轮结束，共 {len(out)} 个账号。")
+    _append_history(out, lines, documents, source)
+    print(f'[automation] source={source} accounts={len(out)} checkin_failed={len(_failed(out))}', flush=True)
+    try:
+        _notify(out, _log)
+    except Exception as exc:
+        _log(f"通知异常：{type(exc).__name__}")
     return out
 
 
@@ -202,13 +267,12 @@ HISTORY_KEEP = 30
 
 
 def _append_history(results: dict[str, dict], lines: list[str],
-                    documents: list[Document]) -> None:
-    """每轮结果落盘。失败静默——历史是加分项，绝不挡签到主流程。"""
+                    documents: list[Document], source="other") -> None:
+    """原子替换历史；失败只记类型，不重放已执行的任务。"""
     try:
-        import os
-        from pathlib import Path
         labels = {d.uid: d.label() for d in documents}
         entry = {
+            "source": source,
             "at": int(time.time() * 1000),
             "results": [{"uid": uid, "label": labels.get(uid, uid), "summary": summary}
                         for uid, summary in results.items()],
@@ -222,11 +286,9 @@ def _append_history(results: dict[str, dict], lines: list[str],
                 hist = []
         hist.insert(0, entry)
         HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        HISTORY_PATH.write_text(json.dumps(hist[:HISTORY_KEEP], ensure_ascii=False, indent=1),
-                                encoding="utf-8")
-        os.chmod(HISTORY_PATH, 0o600)
-    except Exception:
-        pass
+        _write_json(HISTORY_PATH, hist[:HISTORY_KEEP])
+    except Exception as exc:
+        print(f"自动化历史保存失败：{type(exc).__name__}", flush=True)
 
 
 def _notify(result: dict, log: Callable[[str], None]) -> None:
@@ -343,58 +405,135 @@ def checkin_sweep(documents: list[Document],
     return out
 
 
-def _poll_round(accounts: list[Document], last_full_day: str | None,
-                log: Callable[[str], None] = print) -> str | None:
-    """轮询一轮：每天首轮跑全量托管（幂等），其余轮只做签到兜底。
-
-    返回新的 last_full_day（全量托管的执行日期）。
-    """
-    today = time.strftime("%Y-%m-%d")
-    if last_full_day != today:
-        log(f"今日首轮：全量托管（{today}）——")
-        run_all(accounts, log)
-        return today
-    checkin_sweep(accounts, log)
-    return last_full_day
+# One durable reservation per local calendar day. A restart during a full run
+# never replays ambiguous rewards: only check-in is safe to reconcile.
+_RETRY_DELAYS = (300, 900)
 
 
-def poll_worker(log: Callable[[str], None], stop) -> None:  # pragma: no cover
-    """Web 端自动签到线程（双模式，网页保存配置后由服务端重启线程生效）：
+def _day():
+    return time.strftime('%Y-%m-%d')
 
-    - interval：每 N 分钟查一次签到接口，未签则补签；每天首轮全量托管
-    - daily：每天定点（automation.daily_at）跑一次全量托管
 
-    到点现场加载账号库（新增账号自动纳入）。stop 为 threading.Event，
-    关闭开关或重配节奏时 set 立即唤醒退出。
-    """
+def _load_day(day):
+    path = HISTORY_PATH.with_name('automation-daily.json')
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        state = {}
+    if state.get('day') != day:
+        state = {'day': day}
+    return path, state
+
+
+def _eligible(accounts):
+    return [d for d in accounts if d.channel_id == 'buddy' and d.api_ready
+            and 'checkin' in d.capabilities]
+
+
+def _failed(results):
+    return [str(uid) for uid, item in results.items()
+            if 'error' in item or str(item.get('checkin', '失败')).startswith('失败')]
+
+
+def _dispatch(accounts, day, log, stop, interval=False):
+    """Under the same lock as manual/mobile runs. Return retry epoch or zero."""
+    with exclusive():
+        if stop.is_set() or day != _day():
+            return 0
+        path, state = _load_day(day)
+        docs = _eligible(accounts)
+        if not state.get('reserved'):
+            if not docs:
+                log('没有已授权且支持签到的 WorkBuddy 账号，本轮跳过。')
+                return 0
+            # Legacy records have no source: require evidence of all seven tasks.
+            prior = {}
+            if HISTORY_PATH.exists():
+                for entry in json.loads(HISTORY_PATH.read_text(encoding='utf-8')):
+                    if entry.get('source') == 'retry':
+                        continue
+                    if time.strftime('%Y-%m-%d', time.localtime(entry['at']/1000)) != day:
+                        continue
+                    for r in entry['results']:
+                        summary = r['summary']
+                        required = {'buddy', 'checkin', 'tasks', 'streak', 'lottery', 'travel', 'makeup'}
+                        if required.issubset(summary):
+                            prior.setdefault(str(r['uid']), summary)
+            seen = {str(d.uid): prior[str(d.uid)] for d in docs if str(d.uid) in prior}
+            todo = [d for d in docs if str(d.uid) not in seen]
+            state.update(reserved=True, pending=[str(d.uid) for d in docs],
+                         attempts=0, retry_at=time.time()+_RETRY_DELAYS[0])
+            _write_json(path, state)
+            if seen:
+                msg = f'【自动】今日已完整执行 {len(seen)} 个账号，不重复执行完整任务。'
+                log(msg)
+                print('[automation] ' + msg, flush=True)
+            results = _run_locked(todo, log, 'scheduled') if todo else {}
+            state['pending'] = _failed(results) + _failed(seen)
+            state['retry_at'] = time.time()+_RETRY_DELAYS[0] if state['pending'] else 0
+        elif state['pending'] and state['attempts'] < len(_RETRY_DELAYS):
+            if time.time() < state['retry_at']:
+                return state['retry_at']
+            todo = [d for d in docs if str(d.uid) in state['pending']]
+            state['attempts'] += 1
+            n = state['attempts']
+            state['retry_at'] = time.time()+_RETRY_DELAYS[n] if n < len(_RETRY_DELAYS) else 0
+            _write_json(path, state)
+            results = _run_locked(todo, log, 'retry') if todo else {}
+            missing = sorted(set(state['pending']) - {str(k) for k in results})
+            state['pending'] = _failed(results) + missing
+            if not state['pending']:
+                state['retry_at'] = 0
+            elif not state['retry_at']:
+                log(f'自动补签已达上限，仍有 {len(state["pending"])} 个账号需检查。')
+        else:
+            if interval and docs:
+                checkin_sweep(docs, log)
+            return 0
+        _write_json(path, state)
+        return state['retry_at']
+
+
+def poll_worker(log: Callable[[str], None], stop) -> None:
+    """Daily full run, or first interval of each day full + later check-in sweeps."""
     from .store import load_accounts
-    last_full_day: str | None = None
-    log("自动签到托管：已启动。")
+    def report(msg):
+        log(msg)
+        print('[automation] ' + msg, flush=True)
+    report('自动化托管：已启动。')
     while not stop.is_set():
         try:
             cfg = _poll_cfg()
-            if cfg["mode"] == "daily":
-                hh, mm = cfg["daily_at"].split(":")[:2]
-                wait = seconds_until(int(hh), int(mm))
-                log(f"每日定点托管：下一轮 {time.strftime('%m-%d %H:%M', time.localtime(time.time() + wait))}")
+            daily = cfg['mode'] == 'daily'
+            day = _day()
+            if daily:
+                h, m = map(int, cfg['daily_at'].split(':')[:2])
+                now = _dt.datetime.now()
+                target = now.replace(hour=h, minute=m, second=0, microsecond=0)
+                if now < target:
+                    report('每日定点托管：下一轮 ' + target.strftime('%m-%d %H:%M'))
+                    if stop.wait(max(0.1, (target-now).total_seconds())):
+                        return
+            if stop.is_set() or day != _day():
+                continue
+            if daily:
+                report('每日定点托管：开始核对当日任务。')
+            retry_at = _dispatch(load_accounts(), day, log, stop, interval=not daily)
+            if retry_at and day == _day():
+                delay = max(1, retry_at - time.time())
+                if daily:
+                    delay = min(delay, seconds_until(h, m))
+                report('自动补签：下次检查 ' + time.strftime('%m-%d %H:%M',time.localtime(time.time()+delay)))
+            elif daily:
+                delay = seconds_until(h, m)
+                report('每日定点托管：下一轮 ' + time.strftime('%m-%d %H:%M',time.localtime(time.time()+delay)))
             else:
-                accounts = load_accounts()
-                if accounts:
-                    last_full_day = _poll_round(accounts, last_full_day, log)
-                else:
-                    log("轮询：账号库为空，本轮跳过。")
-                wait = cfg["interval_minutes"] * 60
-                log(f"轮询间隔 {cfg['interval_minutes']} 分钟，"
-                    f"下一轮 {time.strftime('%H:%M', time.localtime(time.time() + wait))}")
-            if stop.wait(max(1, wait)):
-                return
-            if cfg["mode"] == "daily":                 # daily 到点：跑全量
-                accounts = load_accounts()
-                if accounts:
-                    run_all(accounts, log)
-                else:
-                    log("账号库为空，本轮跳过。")
-                stop.wait(60)                          # 避免整点重入
+                delay = cfg['interval_minutes'] * 60
+                log('轮询签到：下一轮 ' + time.strftime('%m-%d %H:%M',time.localtime(time.time()+delay)))
+            stop.wait(max(1, delay))
+        except AutomationBusy:
+            log('自动化正在执行，稍后复查。')
+            stop.wait(30)
         except Exception as exc:
-            log(f"轮询异常：{exc}")
+            report(f'轮询异常：{type(exc).__name__}，60 秒后复查。')
             stop.wait(60)

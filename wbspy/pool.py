@@ -319,17 +319,21 @@ class AccountPool:
         return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 100.0
 
     @staticmethod
-    def set_priority_threshold(value) -> float:
+    def set_priority_threshold(value, *, config=None) -> float:
+        import math
         from .store import load_config, save_config
         try:
             v = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError("阈值须为数字")
+        if isinstance(value, bool) or not math.isfinite(v):
+            raise ValueError("阈值须为有限数字")
         if v < 0:
             raise ValueError("阈值不能为负（0 = 关闭积分感知）")
-        cfg = load_config()
+        cfg = load_config() if config is None else config
         cfg.setdefault("gateway", {})["priority_threshold"] = v
-        save_config(cfg)
+        if config is None:
+            save_config(cfg)
         return v
 
     def _credits_cache(self) -> dict:
@@ -460,17 +464,21 @@ class AccountPool:
         return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
 
     @staticmethod
-    def set_credits_floor(value) -> float:
+    def set_credits_floor(value, *, config=None) -> float:
+        import math
         from .store import load_config, save_config
         try:
             v = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError("停用阈值须为数字")
+        if isinstance(value, bool) or not math.isfinite(v):
+            raise ValueError("阈值须为有限数字")
         if v < 0:
             raise ValueError("停用阈值不能为负")
-        cfg = load_config()
+        cfg = load_config() if config is None else config
         cfg.setdefault("gateway", {})["credits_floor"] = v
-        save_config(cfg)
+        if config is None:
+            save_config(cfg)
         return v
 
     def _credits_exhausted(self, doc) -> bool:

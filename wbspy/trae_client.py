@@ -564,7 +564,21 @@ def _detail(token: str, uid: str, function: str) -> list[dict]:
     return rows
 
 
-def _catalog(token: str, uid: str) -> list[tuple[str, str]]:
+def _declared_efforts(item: dict) -> list[str]:
+    # Only use an explicit list. A default or a display label isn't a ladder.
+    reasoning = item.get("reasoning")
+    for source in (item, reasoning):
+        if isinstance(source, dict):
+            for key in ("supported_efforts", "supportedEfforts"):
+                values = source.get(key)
+                if isinstance(values, list):
+                    levels = [v for v in values if isinstance(v, str) and v]
+                    if levels:
+                        return levels
+    return []
+
+
+def _catalog(token: str, uid: str) -> list[tuple[str, str, list[str]]]:
     resp = requests.get(HOST + "/api/remote/v1/models", params={"functions": f"{AGENT_FUNCTION},{MAIN_FUNCTION}"},
                         headers=_headers(token, uid, False), timeout=TIMEOUT)
     if not resp.ok:
@@ -576,7 +590,7 @@ def _catalog(token: str, uid: str) -> list[tuple[str, str]]:
         for model in group.get("models") or []:
             name = str(model.get("name") or "").strip()
             if name:
-                out.append((name, str(model.get("display_name") or name)))
+                out.append((name, str(model.get("display_name") or name), _declared_efforts(model)))
     return out
 
 
@@ -588,14 +602,16 @@ def models(token: str, uid: str) -> list[dict]:
     details = {item.get("config_name"): item for item in _detail(token, uid, MAIN_FUNCTION)}
     details.update({item.get("config_name"): item for item in _detail(token, uid, AGENT_FUNCTION) if item.get("config_name") not in details})
     catalog = _catalog(token, uid)
-    order = catalog or [(key, (value.get("display_config") or {}).get("display_name") or key) for key, value in details.items()]
+    order = catalog or [(key, "", []) for key in details]
     rows = []
-    for model_id, label in order:
+    for model_id, label, efforts in order:
         item = details.get(model_id) or {}
         display = item.get("display_config") or {}
-        rows.append({"id": model_id, "name": str(label or display.get("display_name") or model_id)[:80]})
-    if not rows and details:
-        rows = [{"id": key, "name": str((value.get("display_config") or {}).get("display_name") or key)[:80]} for key, value in details.items()]
+        row = {"id": model_id, "name": str(label or display.get("display_name") or model_id)[:80]}
+        levels = efforts or _declared_efforts(item)
+        if levels:
+            row["supported_efforts"] = levels
+        rows.append(row)
     _MODELS[uid] = (now, rows)
     return rows
 

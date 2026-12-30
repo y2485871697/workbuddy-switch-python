@@ -224,3 +224,110 @@ def test_expiry_across_channels_same_uid_and_no_data(strategy, tmp_path):
         assert book.pick([a,b,c], now + 60000, 0, 0) is b
         assert book.pick([a,b,c], now + 960000, 0, 0) is c
         assert book.pick([a,b,c], now + 7200001, 0, 0) is None
+
+
+def test_effort_parallel_prefixed_http_and_failover(monkeypatch, tmp_path):
+    from wbspy.upstream import normalize_payload, parse_reasoning
+    monkeypatch.setenv('WBSPY_FTP_PORT', '0')
+    monkeypatch.setenv('HOME', str(tmp_path))
+    pool = Pool('buddy', 'trae')
+    mid = 'deepseek-v4.1'
+    wb, trae = pool.clients.values()
+    wb.models = lambda: [{'id': mid, **parse_reasoning({'supportedEfforts': ['high', 'low', 'medium']})}]
+    trae.models = lambda: [{'id': mid, 'supported_efforts': ['none', 'minimal', 'low', 'medium', 'high']}]
+    seen = []
+    gate = Barrier(2)
+    def chat(channel, body):
+        wire = normalize_payload(body) if channel == 'wb' else body
+        seen.append((channel, wire['model'], wire['reasoning_effort']))
+        if gate is not None:
+            gate.wait(timeout=5)
+        return Response(RATE if channel == 'wb' and gate is None else OK)
+    wb.chat = lambda body: chat('wb', body)
+    trae.chat = lambda body: chat('trae', body)
+    async def check():
+        nonlocal gate
+        with patch('wbspy.gateway.LEDGER.record'), patch('wbspy.gateway.load_config', return_value={}):
+            app = create_app(pool, api_key='test')
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test',
+                                         headers={'Authorization': 'Bearer test'}) as client:
+                async def post(prefix, effort):
+                    r = await client.post('/v1/chat/completions', json={'model': prefix + ':' + mid,
+                        'reasoning_effort': effort, 'messages': [{'role': 'user', 'content': 'hi'}]})
+                    assert r.status_code == 200, r.text
+                    assert r.json()['model'] == prefix + ':' + mid
+                await asyncio.gather(post('trae', 'none'), post('trae', 'none'))
+                assert sorted(seen) == [('trae', mid, 'none'), ('wb', mid, 'low')]
+                gate = None
+                seen.clear()
+                pool.session_map.clear()
+                await post('workbuddy', 'minimal')
+                assert seen == [('wb', mid, 'low'), ('trae', mid, 'minimal')]
+                assert not pool.inflight
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('request_fields,expected', [
+    ({'reasoning_effort': 'off'}, 'low'), ({'reasoning_effort': 'medium'}, 'high'),
+    ({'reasoning_effort': 'high'}, 'high'), ({'reasoning': {'effort': 'none'}}, 'low'),
+    ({'thinking': {'type': 'disabled'}, 'enable_thinking': False}, 'low'), ({}, None),
+])
+def test_effort_nearest_up_without_mutation(request_fields, expected):
+    import copy
+    from wbspy.gateway import capability_guard
+    pool = Pool('buddy')
+    wb = pool.clients['buddy', '0']
+    wb.models = lambda: [{'id': 'm', 'supported_efforts': ['high', 'low']}]
+    seen = []
+    wb.chat = lambda body: seen.append(body) or Response()
+    raw = {'model': 'm', **request_fields}
+    original = copy.deepcopy(raw)
+    _, response = pool.chat_failover(raw, guard=capability_guard)
+    response.close()
+    assert raw == original and len(seen) == 1
+    assert seen[0].get('reasoning_effort') == expected
+    if 'thinking' in raw:
+        assert seen[0]['thinking']['type'] == 'enabled' and seen[0]['enable_thinking'] is True
+    if 'reasoning' in raw:
+        assert seen[0]['reasoning']['effort'] == expected
+
+
+def test_effort_never_downgrades_or_bypasses_vision_guard():
+    from wbspy.gateway import capability_guard
+    pool = Pool('buddy', 'trae')
+    wb, trae = pool.clients.values()
+    wb.models = lambda: [{'id': 'm', 'supported_efforts': ['low', 'high'], 'supports_images': False}]
+    trae.models = lambda: [{'id': 'm', 'supported_efforts': ['max']}]
+    doc, response = pool.chat_failover({'model': 'm', 'reasoning_effort': 'xhigh'}, guard=capability_guard)
+    response.close()
+    assert doc.channel_id == 'trae'
+    pool.disabled.add('trae')
+    for effort in ('xhigh', 'unknown'):
+        with pytest.raises(UpstreamError) as caught:
+            pool.chat_failover({'model': 'm', 'reasoning_effort': effort}, guard=capability_guard)
+        assert caught.value.code == 'effort_unsupported' and caught.value.status == 400
+    with pytest.raises(UpstreamError) as caught:
+        pool.chat_failover({'model': 'm', 'reasoning_effort': 'none',
+                            'messages': [{'content': [{'type': 'image_url'}]}]}, guard=capability_guard)
+    assert caught.value.code == 'model_vision_unsupported' and len(pool.calls) == 1
+
+
+def test_trae_declared_effort_metadata_and_unknown_passthrough():
+    from wbspy import trae_client as tc
+    from wbspy.gateway import capability_guard
+    catalog = {'data': {'list': [{'function': tc.AGENT_FUNCTION, 'models': [
+        {'name': 'a', 'supported_efforts': ['none', 'high']}, {'name': 'b'}, {'name': 'm'}]}]}}
+    details = [{'config_name': 'b', 'reasoning': {'supportedEfforts': ['minimal', 'low']}},
+               {'config_name': 'm', 'reasoning': {'effort': 'high'}}]
+    with patch.object(tc, '_MODELS', {}), patch.object(tc, '_detail', return_value=details), \
+            patch.object(tc.requests, 'get', return_value=SimpleNamespace(ok=True, json=lambda: catalog)):
+        rows = tc.models('test', 'example')
+    assert [r.get('supported_efforts') for r in rows] == [['none', 'high'], ['minimal', 'low'], None]
+    pool = Pool('trae')
+    trae = pool.clients['trae', '0']
+    trae.models = lambda: rows
+    seen = []
+    trae.chat = lambda body: seen.append(body) or Response()
+    _, response = pool.chat_failover({'model': 'm', 'reasoning_effort': 'none'}, guard=capability_guard)
+    response.close()
+    assert seen == [{'model': 'm', 'reasoning_effort': 'none'}]

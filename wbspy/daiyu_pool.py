@@ -14,6 +14,47 @@ from .upstream import UpstreamError
 TRAE_SLOTS = 8
 
 
+# Only the guest reconciles efforts. An omitted effort means provider default,
+# not "off". Never infer ability from a model name or the catalog's list order.
+_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+
+
+def _route_payload(payload, row):
+    supported = row.get('supported_efforts')
+    if not isinstance(supported, list) or not supported:
+        return payload
+    requested = payload.get('reasoning_effort')
+    reasoning, thinking = payload.get('reasoning'), payload.get('thinking')
+    if requested is None and isinstance(reasoning, dict):
+        requested = reasoning.get('effort')
+    if requested is None and (payload.get('enable_thinking') is False or payload.get('thinking_mode') is False
+                              or thinking is False or isinstance(thinking, dict) and thinking.get('type') == 'disabled'):
+        requested = 'none'
+    if not isinstance(requested, str) or not requested:
+        return payload
+    chosen = requested if requested in supported else None
+    if chosen is None and requested in ('off', 'none'):
+        chosen = next((e for e in ('none', 'off') if e in supported), None)
+    level = 'none' if requested == 'off' else requested
+    if chosen is None and level in _EFFORTS:
+        chosen = next((e for e in _EFFORTS[_EFFORTS.index(level) + 1:] if e in supported), None)
+    if chosen is None:
+        raise UpstreamError(400, 'effort_unsupported', '该模型没有支持所选思考档位或更高档位的可用账号。')
+    if chosen == payload.get('reasoning_effort'):
+        return payload
+    body = {**payload, 'reasoning_effort': chosen}
+    if isinstance(reasoning, dict) and 'effort' in reasoning:
+        body['reasoning'] = {**reasoning, 'effort': chosen}
+    if chosen not in ('none', 'off'):
+        # Some clients encode disabled twice. Don't send low + disabled together.
+        for key in ('enable_thinking', 'thinking_mode', 'thinking'):
+            if body.get(key) is False:
+                body[key] = True
+        if isinstance(thinking, dict) and thinking.get('type') == 'disabled':
+            body['thinking'] = {**thinking, 'type': 'enabled'}
+    return body
+
+
 def _first_error(error):
     code = str(error.get('code') or error.get('type') or '')
     if code in ('insufficient_quota', 'upstream_quota'):
@@ -107,7 +148,9 @@ class DaiyuPool(AccountPool):
             return super()._models_by_account_raw(ttl)
 
     def _routes(self, model, lane, payload, guard):
-        routes = set()
+        # Keep each candidate's effective body local to this request. Check and
+        # send the same effort even if a concurrent refresh replaces the catalog.
+        routes = {}
         rejected = None
         for doc, rows in self._models_by_account_raw():
             if not self._is_usable(doc, '*'):
@@ -119,14 +162,15 @@ class DaiyuPool(AccountPool):
             if row is None:
                 # No catalog evidence: preserve direct routing only for the requested lane.
                 if not rows and _lane_of(doc) == lane:
-                    routes.add(_key(doc))
+                    routes[_key(doc)] = payload
                 continue
             try:
-                guard([row], rid, payload)
+                body = _route_payload(payload, row)
+                guard([row], rid, body)
             except UpstreamError as exc:
                 rejected = exc
                 continue
-            routes.add(_key(doc))
+            routes[_key(doc)] = body
         if not routes and rejected:
             raise rejected
         return routes
@@ -217,8 +261,8 @@ class DaiyuPool(AccountPool):
             tried.add(k)
             admission = None
             try:
-                body = inject(doc, payload) if inject else payload
-                response = self._chat_safe(doc, dict(body))
+                body = dict(routes[k])
+                response = self._chat_safe(doc, inject(doc, body) if inject else body)
                 admission = Admission(response, lambda key=k: self._release(key))
                 try:
                     return doc, admission.open()

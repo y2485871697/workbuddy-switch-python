@@ -124,6 +124,16 @@ class LoginSessionManager:
 
     # -- 回调投递（/authorize 端点 → 等待中的 flow）---------------------------
 
+    def paste_trae(self, ticket_id: str, params: dict) -> None:
+        """A local paste belongs to exactly one active TRAE sheet, never another ticket."""
+        with self._lock:
+            ticket = self._tickets.get(ticket_id)
+            if (not ticket or ticket.channel_id != "trae" or ticket.document is not None
+                    or ticket.error or ticket.callback or time.time() > ticket.expires_at
+                    or any(params.get(k) and params[k] != ticket.state for k in ("state", "loginTraceID"))):
+                raise ValueError("callback")
+            ticket.callback = dict(params)
+
     def deliver_callback(self, params: dict) -> str:
         """按 state/loginTraceID 找到等待中的票据并投递回调参数。
 
@@ -135,7 +145,7 @@ class LoginSessionManager:
             waiting = [t for t in self._tickets.values()
                        if t.channel_id == "trae" and t.document is None and time.time() <= t.expires_at]
             ticket = next((t for t in self._tickets.values() if state and t.state == state), None)
-            if ticket is None and pasted and len(waiting) == 1:
+            if ticket is None and not state and pasted and len(waiting) == 1:
                 ticket = waiting[0]
         if not ticket and (not state or len(state) > 200):
             return "回调参数无效，请返回应用重试。"

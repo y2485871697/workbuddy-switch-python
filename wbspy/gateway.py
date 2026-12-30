@@ -224,6 +224,9 @@ def _sse_stream(resp, show_model: str) -> Iterator[bytes]:
 
 def _sse_aggregate(resp, route_model: str) -> dict:
     """上游强制流式 → 聚合 SSE 块为完整 chat.completion（对齐参考实现）。"""
+    from .trae_native import NativeResponse
+    if isinstance(resp, NativeResponse):
+        return resp.trae_aggregate(route_model)
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     usage: dict | None = None

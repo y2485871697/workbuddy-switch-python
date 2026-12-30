@@ -1,7 +1,7 @@
 """TRAE 国服客户端：登录换票、模型目录、积分和 OpenAI 兼容聊天。
 
 协议来自 TraeWork2API Android（jiunianyyds/traework2api-android，MIT）。
-只接国服个人号：聊天走 agent-v5，预输出失败再走一次 agent-v3。
+代鱼通过 bind_android 使用原生 V5/V3。未绑定的独立桌面网关保留原有行为。
 工具调用交回客户端，本进程不执行工具。
 """
 
@@ -644,6 +644,19 @@ def exchange(refresh: str) -> dict:
             "expiresAt": expires or int((time.time() + 14 * 86400) * 1000)}
 
 
+_android_chat = None
+
+
+def bind_android(port: int, proof: str) -> None:
+    """The Android launcher binds once per guest, before accepting HTTP traffic."""
+    from functools import partial
+    from .trae_native import native_chat
+    global _android_chat
+    if _android_chat is not None or not 0 < port < 65536 or not re.fullmatch(r'[0-9a-f]{64}', proof):
+        raise RuntimeError('android bridge')
+    _android_chat = partial(native_chat, port, proof)
+
+
 class TraeClient:
     def __init__(self, doc: Document):
         self.doc = doc
@@ -652,7 +665,8 @@ class TraeClient:
         return models(self.doc.token, self.doc.uid)
 
     def chat(self, payload: dict, **_kw):
-        return chat(payload, self.doc.token, self.doc.uid)
+        transport = _android_chat if _android_chat is not None else chat
+        return transport(payload, self.doc.token, self.doc.uid)
 
     def credits(self) -> dict:
         return credits(self.doc.token, self.doc.uid)

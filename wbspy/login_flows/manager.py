@@ -130,11 +130,15 @@ class LoginSessionManager:
         返回给浏览器的提示文案；找不到票据或已过期返回对应错误提示。
         """
         state = str(params.get("loginTraceID") or params.get("state") or "")
-        if not state or len(state) > 200:
-            return "回调参数无效，请返回应用重试。"
+        pasted = any(params.get(k) for k in ("refreshToken", "refresh_token", "userJwt", "userInfo", "code"))
         with self._lock:
-            ticket = next((t for t in self._tickets.values()
-                           if t.state == state), None)
+            waiting = [t for t in self._tickets.values()
+                       if t.channel_id == "trae" and t.document is None and time.time() <= t.expires_at]
+            ticket = next((t for t in self._tickets.values() if state and t.state == state), None)
+            if ticket is None and pasted and len(waiting) == 1:
+                ticket = waiting[0]
+        if not ticket and (not state or len(state) > 200):
+            return "回调参数无效，请返回应用重试。"
         if ticket is None:
             return "授权会话不存在或已完成，请关闭此页。"
         if ticket.document is not None:

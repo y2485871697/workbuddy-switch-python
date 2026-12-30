@@ -28,3 +28,11 @@ TypeScript/Electron 源码；借鉴的是其产品形态、登录渠道设计与
 
 本项目仅用于个人学习与研究，与 WorkBuddy、腾讯及文中提到的任何
 第三方厂商均无关联或背书关系。
+
+## 4. TRAE 国服协议 — 来自 TraeWork2API Android（MIT）
+
+`wbspy/trae_client.py` 中的国服登录换票、模型目录、积分和 agent-v5/v3
+聊天协议改编自 [traework2api-android](https://github.com/jiunianyyds/traework2api-android)
+（Copyright (c) 玖念），按其 MIT 许可证使用。该项目的界面骨架另改编自
+[WorkBuddy2API-Android](https://github.com/jilin0105/WorkBuddy2API-Android)（MIT）。
+本项目只移植协议，不复制其界面。

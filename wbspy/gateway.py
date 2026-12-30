@@ -1134,7 +1134,7 @@ def create_app(pool: AccountPool, api_key: str = "") -> FastAPI:
                 if not getattr(app.state, "gw_vision", True):
                     return {}
                 mid = str(m.get("id") or "")
-                if mid.startswith(("cline:", "qoder:", "qodercn:")):
+                if mid.startswith(("cline:", "qoder:", "qodercn:", "trae:")):
                     return {}
                 if m.get("supports_images") is False:
                     return {}
@@ -1454,7 +1454,7 @@ def create_app(pool: AccountPool, api_key: str = "") -> FastAPI:
                 LEDGER.record(model=model, error=exc.code)
                 tail = model.rsplit("/", 1)[-1]
                 head = model.split("/", 1)[0]
-                fb_lane = head if head in ("cline", "qoder", "qodercn", "zcode") \
+                fb_lane = head if head in ("cline", "qoder", "qodercn", "zcode", "trae") \
                     else "workbuddy"
                 try:
                     doc2, resp2 = pool.chat_failover({**raw, "model": tail},
@@ -1488,11 +1488,11 @@ def create_app(pool: AccountPool, api_key: str = "") -> FastAPI:
                                                         or "")) // 3)
                 return JSONResponse(body2, headers=hdrs2)
 
-        # ── 路由二：登录账号池（WorkBuddy 系 / Cline / Qoder，按前缀选泳道）──
+        # ── 路由二：登录账号池（WorkBuddy 系 / Cline / Qoder / TRAE，按前缀选泳道）──
         # 泳道内多账号轮换容错；纯模型名等价 workbuddy:<model>
         lane = "workbuddy"
         head, sep, rest = model.partition(":")
-        if sep and head in ("cline", "qoder", "qodercn", "zcode"):
+        if sep and head in ("cline", "qoder", "qodercn", "zcode", "trae"):
             lane = head
             raw = {**raw, "model": rest}
         elif sep and head in ("workbuddy", "cn", "global"):
@@ -1531,7 +1531,7 @@ def create_app(pool: AccountPool, api_key: str = "") -> FastAPI:
                     # 调出哪个号都能用上别的号记住的事
                     peers = [x for x in pool.documents.values()
                              if getattr(x, "channel_id", None)
-                             not in ("cline", "qoder", "qodercn", "zcode")]
+                             not in ("cline", "qoder", "qodercn", "zcode", "trae")]
                     entries = _memory.collect_entries(d, peers=peers)
                     if not entries:
                         return payload
@@ -1605,7 +1605,7 @@ def create_app(pool: AccountPool, api_key: str = "") -> FastAPI:
                 if grp is None:
                     return None
                 kw = str(grp["keyword"]).strip().casefold()
-                LANES = ("cline", "qoder", "qodercn", "zcode")
+                LANES = ("cline", "qoder", "qodercn", "zcode", "trae")
                 cands: list[tuple[int, float, str]] = []
                 for r in app.state.model_cache or []:
                     rid = str(r.get("id") or "")

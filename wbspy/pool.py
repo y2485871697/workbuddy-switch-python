@@ -57,6 +57,9 @@ def _client_for(doc: Document):
     if doc.channel_id == "codearts":
         from .codearts_snap import CodeArtsClient
         return CodeArtsClient(doc)
+    if doc.channel_id == "trae":
+        from .trae_client import TraeClient
+        return TraeClient(doc)
     return WorkBuddyClient(doc)
 
 

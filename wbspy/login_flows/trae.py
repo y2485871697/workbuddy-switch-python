@@ -60,7 +60,8 @@ def start(channel, ticket: Ticket) -> None:
     verifier, challenge = _pkce()
 
     sharecode = os.environ.get("WBSPY_PUBLIC_SHARECODE", "")
-    callback = f"{_public_base(ticket)}/authorize"
+    # 手机浏览器打不开网关自己的回调。固定官方本机回调，由用户把整条地址粘回来。
+    callback = "http://127.0.0.1:18080/authorize"
     if sharecode:
         callback += f"?sharecode={quote_plus(sharecode)}"
 
@@ -98,8 +99,9 @@ def start(channel, ticket: Ticket) -> None:
     ticket.auth_url = url
     ticket.qr_content = url
     ticket.qr_svg = qr_svg(url)
-    ticket.message = ("在新窗口打开 TRAE 授权页完成登录；"
-                      "登录后浏览器会自动跳回本服务，无需手动操作")
+    ticket.message = ("用浏览器打开 TRAE 国服授权页并登录。"
+                      "浏览器会停在打不开的 127.0.0.1:18080 地址，"
+                      "把地址栏整条链接粘回授权页。")
 
 
 def _parse_callback(cb: dict) -> dict:
@@ -108,7 +110,12 @@ def _parse_callback(cb: dict) -> dict:
     def json_param(raw: str | None):
         if not raw:
             return None
-        for candidate in (raw,):
+        from urllib.parse import unquote_plus
+        seen = []
+        for candidate in (raw, unquote_plus(raw)):
+            if candidate in seen:
+                continue
+            seen.append(candidate)
             try:
                 parsed = json.loads(candidate)
                 if isinstance(parsed, dict):
@@ -127,7 +134,7 @@ def _parse_callback(cb: dict) -> dict:
     user_jwt = json_param(cb.get("userJwt"))
     auth_code_info = json_param(cb.get("authCodeInfo"))
 
-    refresh = cb.get("refreshToken") or text(user_jwt, "RefreshToken")
+    refresh = cb.get("refreshToken") or cb.get("refresh_token") or text(user_jwt, "RefreshToken")
     jwt_token = text(user_jwt, "Token")
     uid = text(user_info, "UserID")
     nickname = text(user_info, "ScreenName")

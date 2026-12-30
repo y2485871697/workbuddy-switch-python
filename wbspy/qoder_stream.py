@@ -88,6 +88,8 @@ class _EncryptedShapeResponse:
                 parsed = json.loads(inner)
             except ValueError:
                 parsed = {}
+            if getattr(self, 'structured_errors', False):
+                return 'data: ' + json.dumps({'error': {'code': parsed.get('code') or 'upstream_error'}})
             code = parsed.get("code")
             msg = str(parsed.get("message") or parsed.get("error") or inner)[:200]
             note = f"[Qoder 上游错误{' ' + str(code) if code else ''}] {msg}"

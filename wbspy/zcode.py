@@ -191,6 +191,9 @@ class _OpenAIShapeResponse:
                     usage_out["completion_tokens"] = u["output_tokens"]
             elif etype == "error":
                 err = ev.get("error") or {}
+                if getattr(self, 'structured_errors', False):
+                    yield 'data: ' + json.dumps({'error': {'code': err.get('code') or err.get('type') or 'upstream_error'}})
+                    return
                 note = str(err.get("message") or "上游错误")[:200]
                 yield self._chunk({"content": f"\n\n[ZCode 上游错误] {note}"})
                 stop_reason = stop_reason or "stop"

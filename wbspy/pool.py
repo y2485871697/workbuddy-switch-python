@@ -580,6 +580,12 @@ class AccountPool:
                 self._cursor = (self._cursor + 1) % len(candidates)
                 doc = candidates[self._cursor]
 
+        # Mixed candidates: apply the TRAE preference only after strategy chose TRAE.
+        if lane is None and doc.channel_id == 'trae' and self.credit_book is not None:
+            peers = [d for d in candidates if d.channel_id == 'trae']
+            if len(peers) > 1:
+                doc = self.credit_book.pick(peers, int(now * 1000), self._credits_floor(),
+                                            self._priority_threshold() if strategy == 'priority' else 0) or doc
         k = _key(doc)
         self.last_used[k] = now
         if session:

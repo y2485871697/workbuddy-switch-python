@@ -36,7 +36,8 @@ from starlette.concurrency import run_in_threadpool
 
 from . import aggregate, convert
 from .context_budget import trim as trim_context
-from .pool import AccountPool
+from .pool import AccountPool, _lane_of
+from .daiyu_pool import DaiyuPool
 from .store import load_config
 from .usage import LEDGER, estimate_tokens
 from .upstream import EMBEDDING_MODELS, UpstreamError
@@ -264,6 +265,71 @@ def _sse_aggregate(resp, route_model: str) -> dict:
                          "finish_reason": finish or "stop"}],
             "usage": usage or {}}
     return body
+
+
+class _PoolStream(StreamingResponse):
+    """Close the reservation even on disconnect before the first ASGI send."""
+    def __init__(self, upstream, model, headers, record):
+        self.upstream, self.record = upstream, record
+
+        def consume():
+            try:
+                yield from _sse_stream(upstream, model)
+            except Exception:
+                # Committed stream: terminal error, never a new admission or a bare EOF.
+                yield b'data: {"error":{"type":"server_error","code":"upstream_interrupted"}}\n\n'
+        super().__init__(consume(), media_type='text/event-stream', headers=headers)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.upstream.close()
+            self.record()
+
+
+async def _guest_chat(pool, request, raw, session, lane, model):
+    from anyio import from_thread
+    from .trae_native import aggregate_lines
+    # Do not block the ASGI loop on catalog, connect, first token or aggregation.
+    try:
+        doc, response = await run_in_threadpool(
+            pool.chat_failover, raw, session=session, lane=lane, guard=capability_guard,
+            disconnected=lambda: from_thread.run(request.is_disconnected))
+        handed_off = False
+        try:
+            actual = pool._route_id(doc, raw['model'])
+            headers = {'X-Wbspy-Account': doc.uid[:12], 'X-Wbspy-Memory': 'off'}
+
+            def record(completion=0):
+                LEDGER.record(model=actual, provider=_lane_of(doc), account=doc.uid[:12],
+                              prompt_tokens=estimate_tokens(raw.get('messages', [])),
+                              completion_tokens=completion)
+            if raw.get('stream'):
+                result = _PoolStream(response, model, headers, record)
+                handed_off = True
+                return result
+            try:
+                body = await run_in_threadpool(aggregate_lines, response, model)
+            except Exception as exc:
+                raise UpstreamError(502, 'upstream_interrupted', '上游响应中断。') from exc
+            record(len(body['choices'][0]['message']['content']) // 3)
+            return JSONResponse(body, headers=headers)
+        finally:
+            if not handed_off:
+                response.close()
+    except UpstreamError as exc:
+        # Never let an error become a successful summary. Distinguish admission
+        # from quota, auth and other terminal failures, including on warm cooldowns.
+        LEDGER.record(model=model, provider=lane, error=exc.code)
+        if exc.kind == 'auth':
+            exc = UpstreamError(503, 'upstream_account_unavailable', '上游账号暂不可用。')
+        busy = exc.code == 'daiyu_pool_busy'
+        code = 'insufficient_quota' if exc.code == 'upstream_quota' else exc.code
+        return JSONResponse(status_code=exc.status,
+                            content={'error': {'type': 'rate_limit_error' if busy else 'daiyu_pool_error',
+                                               'code': code, 'message': exc.message}},
+                            headers={'Retry-After': str(exc.retry_after)} if busy else None)
 
 
 def create_app(pool: AccountPool, api_key: str = "") -> FastAPI:
@@ -1445,6 +1511,14 @@ def create_app(pool: AccountPool, api_key: str = "") -> FastAPI:
             return await _agent_chat(raw, model, request)
 
         # ── 路由一：聚合渠道 <provider>/<model> ─────────────────────────────
+        if isinstance(pool, DaiyuPool):
+            head, sep, tail = model.partition(':')
+            lanes = {'cline', 'qoder', 'qodercn', 'zcode', 'trae', 'codearts', 'workbuddy', 'cn', 'global'}
+            lane = head if sep and head in lanes - {'cn', 'global'} else 'workbuddy'
+            if sep and head in lanes:
+                raw = {**raw, 'model': tail}
+            raw, _ = trim_context(raw)
+            return await _guest_chat(pool, request, raw, session, lane, model)
         if "/" in model and not model.startswith(("workbuddy:", "cn:", "global:")):
             try:
                 return _aggregate_chat(raw)

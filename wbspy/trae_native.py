@@ -29,6 +29,10 @@ class NativeResponse:
                 raise UpstreamError(502, 'upstream_transport_error', 'TRAE 响应中断。')
             if line.startswith(b'error:'):
                 code = line[6:].strip()
+                if code == b'rate':
+                    raise UpstreamError(429, 'upstream_rate_limit', 'TRAE 账号繁忙。', retry_after=2)
+                if code == b'rejected':
+                    raise UpstreamError(400, 'upstream_rejected', 'TRAE 拒绝了请求。')
                 if code == b'quota':
                     raise UpstreamError(429, 'upstream_quota', 'TRAE 额度不足。', retry_after=1800)
                 if code == b'auth':
@@ -60,37 +64,43 @@ class NativeResponse:
             yield (line + '\n\n').encode()
 
     def trae_aggregate(self, model):
-        text, reasoning, calls = [], [], {}
-        finish, usage, ident = '', {}, ''
-        for line in self.iter_lines(decode_unicode=True):
-            if line == 'data: [DONE]':
-                break
-            chunk = json.loads(line[5:])
-            if chunk.get('error'):
-                raise UpstreamError(502, 'upstream_error', 'TRAE 响应中断。')
-            ident = chunk.get('id') or ident
-            usage = chunk.get('usage') or usage
-            for choice in chunk.get('choices') or []:
-                delta = choice.get('delta') or {}
-                text.append(delta.get('content') or '')
-                reasoning.append(delta.get('reasoning_content') or '')
-                finish = choice.get('finish_reason') or finish
-                for i, part in enumerate(delta.get('tool_calls') or []):
-                    item = calls.setdefault(part.get('index', i), {'type': 'function', 'id': '',
-                                            'function': {'name': '', 'arguments': ''}})
-                    item['id'] = part.get('id') or item['id']
-                    fn = part.get('function') or {}
-                    for field in ('name', 'arguments'):
-                        item['function'][field] += fn.get(field) or ''
-        msg = {'role': 'assistant', 'content': ''.join(text)}
-        if not msg['content'].strip() and not calls:
-            raise UpstreamError(502, 'upstream_error', 'TRAE 没有可见回答。')
-        if any(reasoning):
-            msg['reasoning_content'] = ''.join(reasoning)
-        if calls:
-            msg['tool_calls'] = [calls[i] for i in sorted(calls)]
-        return {'id': ident, 'object': 'chat.completion', 'created': int(time.time()), 'model': model,
-                'choices': [{'index': 0, 'message': msg, 'finish_reason': finish or 'stop'}], 'usage': usage}
+        return aggregate_lines(self, model)
+
+
+def aggregate_lines(response, model):
+    text, reasoning, calls = [], [], {}
+    finish, usage, ident = '', {}, ''
+    for line in response.iter_lines(decode_unicode=True):
+        if not line.startswith('data:'):
+            continue
+        if line[5:].strip() == '[DONE]':
+            break
+        chunk = json.loads(line[5:])
+        if chunk.get('error'):
+            raise UpstreamError(502, 'upstream_error', '上游响应中断。')
+        ident = chunk.get('id') or ident
+        usage = chunk.get('usage') or usage
+        for choice in chunk.get('choices') or []:
+            delta = choice.get('delta') or choice.get('message') or {}
+            text.append(delta.get('content') or '')
+            reasoning.append(delta.get('reasoning_content') or '')
+            finish = choice.get('finish_reason') or finish
+            for i, part in enumerate(delta.get('tool_calls') or []):
+                item = calls.setdefault(part.get('index', i), {'type': 'function', 'id': '',
+                                        'function': {'name': '', 'arguments': ''}})
+                item['id'] = part.get('id') or item['id']
+                fn = part.get('function') or {}
+                for field in ('name', 'arguments'):
+                    item['function'][field] += fn.get(field) or ''
+    msg = {'role': 'assistant', 'content': ''.join(text)}
+    if not msg['content'].strip() and not calls:
+        raise UpstreamError(502, 'upstream_error', '上游没有可见回答。')
+    if any(reasoning):
+        msg['reasoning_content'] = ''.join(reasoning)
+    if calls:
+        msg['tool_calls'] = [calls[i] for i in sorted(calls)]
+    return {'id': ident, 'object': 'chat.completion', 'created': int(time.time()), 'model': model,
+            'choices': [{'index': 0, 'message': msg, 'finish_reason': finish or 'stop'}], 'usage': usage}
 
 
 def native_chat(port, proof, payload, token, uid):

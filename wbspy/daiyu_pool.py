@@ -110,7 +110,11 @@ class DaiyuPool(AccountPool):
         routes = set()
         rejected = None
         for doc, rows in self._models_by_account_raw():
+            if not self._is_usable(doc, '*'):
+                continue
             rid = self._route_id(doc, model)
+            if rid in getattr(self, 'closed', {}).get(doc.channel_id, ()):
+                continue
             row = next((r for r in rows if r['id'] == rid), None)
             if row is None:
                 # No catalog evidence: preserve direct routing only for the requested lane.
@@ -126,6 +130,14 @@ class DaiyuPool(AccountPool):
         if not routes and rejected:
             raise rejected
         return routes
+
+    def _channel_ties(self, candidates):
+        loads = Counter()
+        for key, n in self.inflight.items():
+            if key in self.documents:
+                loads[self.documents[key].channel_id] += n
+        low = min(loads[d.channel_id] for d in candidates)
+        return [d for d in candidates if loads[d.channel_id] == low]
 
     def _reserve(self, routes, model, tried, session, last):
         # Selection and increment are indivisible, but no upstream I/O holds this lock.
@@ -163,10 +175,11 @@ class DaiyuPool(AccountPool):
                                         retry_after=max(1, math.ceil(min(waits))))
                 raise UpstreamError(503, 'no_available_accounts', '此模型没有可用账号。')
             ready = [d for d in candidates if not self._credits_exhausted(d)] or candidates
-            def load(d):
-                return self.inflight[_key(d)], loads[d.channel_id]
-            low = min(map(load, ready))
-            allowed = {_key(d) for d in ready if load(d) == low}
+            # Never stack a parallel shard on a busy account just because its
+            # credits expire sooner. At equal load, use the shared credit policy.
+            low = min(self.inflight[_key(d)] for d in ready)
+            idle = [d for d in ready if self.inflight[_key(d)] == low]
+            allowed = {_key(d) for d in idle}
             doc = self.pick(model, exclude=self.documents.keys() - allowed, session=session, lane=None)
             if doc is None:
                 raise UpstreamError(503, 'no_available_accounts', '账号状态已变化。')

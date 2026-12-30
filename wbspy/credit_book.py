@@ -62,12 +62,14 @@ class CreditBook:
             self.preferred = None
 
     def record(self, doc, report):
-        if doc.channel_id not in ('buddy', 'workbuddy', 'trae') or not number(report.get('total')):
+        if not number(report.get('total')):
             return
         now = int(time.time() * 1000)
         key = store.account_key(doc)
         groups = {}
-        for p in report.get('packages', []):
+        for p in report.get('packages') or []:
+            if not isinstance(p, dict):
+                continue
             end, amount = p.get('expires_at'), p.get('remain')
             if number(end) and now < end < 253402300800000 and number(amount) and amount:
                 groups[int(end)] = groups.get(int(end), 0) + amount
@@ -119,32 +121,31 @@ class CreditBook:
         return result
 
     def pick(self, candidates, now, floor, threshold):
-        # Called only for new TRAE assignments after the normal eligibility gates.
+        # Selection is shared; credential renewal remains specific to TRAE.
         with self.lock:
             opt = self.options
             if not opt['expiry_first']:
                 return None
             rank = []
             for doc in candidates:
-                if doc.channel_id != 'trae':
-                    continue
-                row = self.accounts.get(store.account_key(doc), {})
+                key = store.account_key(doc)
+                row = self.accounts.get(key, {})
                 if not 0 <= now - row.get('at', 0) <= FRESH or not row.get('packs'):
                     continue
                 end, amount = next(((t, a) for t, a in row['packs'] if t > now), (0, 0))
                 total = row['total']
                 if (0 < end - now <= opt['window_hours'] * 3600000 and
                         total > floor and total >= threshold and amount >= opt['minimum']):
-                    rank.append((end, -amount, -total, doc.uid, doc))
+                    rank.append((end, key, doc))
             if not rank:
                 return None
-            best = min(rank, key=lambda r: r[:4])
-            current = next((r for r in rank if r[3] == self.preferred), None)
+            best = min(rank, key=lambda r: r[0])
+            current = next((r for r in rank if r[1] == self.preferred), None)
             if current and (now < self.until or current[0] - best[0] < 900000):
-                return current[4]
-            self.preferred = best[3]
+                return current[2]
+            self.preferred = best[1]
             self.until = now + opt['cooldown'] * 60000
-            return best[4]
+            return best[2]
 
     def due(self, doc, now):
         opt = self.options

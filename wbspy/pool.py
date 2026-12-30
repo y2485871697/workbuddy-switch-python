@@ -360,9 +360,9 @@ class AccountPool:
         return v
 
     def credit_key(self, doc):
-        if self.credit_book is not None and doc.channel_id == 'trae':
+        if self.credit_book is not None:
             from .store import account_key
-            return 'trae:' + account_key(doc)
+            return doc.channel_id + ':' + account_key(doc)
         return doc.uid
 
     def _credits_cache(self) -> dict:
@@ -523,6 +523,9 @@ class AccountPool:
         return isinstance(total, (int, float)) and not isinstance(total, bool) \
             and total <= max(self._credits_floor(), 0.0)
 
+    def _channel_ties(self, candidates):
+        return candidates
+
     def pick(self, model: str, exclude: set | None = None,
              session: str | None = None, lane: str | None = "workbuddy") -> Document | None:
         """按分配策略选择健康账号；session 给定时优先粘住上次用的号。
@@ -561,9 +564,11 @@ class AccountPool:
 
         strategy = self._distribution()
         preferred = None
-        if lane == 'trae' and self.credit_book is not None and len(candidates) > 1:
+        if self.credit_book is not None and len(candidates) > 1:
             preferred = self.credit_book.pick(candidates, int(now * 1000), self._credits_floor(),
                                               self._priority_threshold() if strategy == 'priority' else 0)
+        if lane is None and preferred is None and self.credit_book is not None:
+            candidates = self._channel_ties(candidates)
         if preferred is not None:
             doc = preferred
         elif strategy == "priority":
@@ -580,12 +585,6 @@ class AccountPool:
                 self._cursor = (self._cursor + 1) % len(candidates)
                 doc = candidates[self._cursor]
 
-        # Mixed candidates: apply the TRAE preference only after strategy chose TRAE.
-        if lane is None and doc.channel_id == 'trae' and self.credit_book is not None:
-            peers = [d for d in candidates if d.channel_id == 'trae']
-            if len(peers) > 1:
-                doc = self.credit_book.pick(peers, int(now * 1000), self._credits_floor(),
-                                            self._priority_threshold() if strategy == 'priority' else 0) or doc
         k = _key(doc)
         self.last_used[k] = now
         if session:

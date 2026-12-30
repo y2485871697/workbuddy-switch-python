@@ -407,9 +407,11 @@ class ZCodeClient:
                 raw.get("total_units"), (int, float)) else None
             total += remain
             exp = raw.get("expires_at")
+            if type(exp) in (int, float) and 1_000_000_000 <= exp < 10_000_000_000:
+                exp *= 1000
             if isinstance(exp, (int, float)) and (nearest is None or exp < nearest):
                 nearest = exp
             packages.append({"name": str(raw.get("show_name") or "套餐"),
-                             "remain": remain, "size": size, "monthly": False})
+                             "remain": remain, "size": size, "monthly": False, "expires_at": exp})
         return {"total": total, "packages": packages, "expiring_soon": 0,
                 "nearest_expiry": nearest, "unit": "tokens"}

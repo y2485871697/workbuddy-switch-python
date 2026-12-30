@@ -192,3 +192,35 @@ def test_http_all_busy_and_recovery(monkeypatch, tmp_path):
                 assert r.json()['choices'][0]['message']['tool_calls'][0]['id'] == 't'
                 assert not pool.inflight
     asyncio.run(check())
+
+
+@pytest.mark.parametrize('strategy', ['priority', 'round-robin', 'balanced'])
+def test_expiry_across_channels_same_uid_and_no_data(strategy, tmp_path):
+    from wbspy import store
+    from wbspy.credit_book import CreditBook
+    now = 1800000000000
+    pool = Pool('trae', 'buddy', 'zcode', 'cline')
+    pool.strategy = strategy
+    a, b, c, unknown = pool.documents.values()
+    with patch.object(store, 'ROOT', tmp_path), patch('time.time', return_value=now / 1000):
+        pool.credit_book = book = CreditBook()
+        assert len({pool.credit_key(d) for d in pool.documents.values()}) == 4
+        def expires(doc, hours):
+            book.record(doc, {'total': 200, 'packages': [{'expires_at': now + 3600000 * hours, 'remain': 200}]})
+        expires(a, 30)
+        expires(b, 12)
+        expires(c, 20)
+        first, r1 = pool.send()
+        assert first is b
+        second, r2 = pool.send()
+        assert second is c
+        r1.close()
+        r2.close()
+        book.configure('minimum', '201')
+        assert book.pick([a,b,c,unknown], now, 0, 0) is None
+        book.configure('minimum', '100')
+        assert book.pick([a,b,c,unknown], now, 0, 0) is b
+        expires(c, 3)
+        assert book.pick([a,b,c], now + 60000, 0, 0) is b
+        assert book.pick([a,b,c], now + 960000, 0, 0) is c
+        assert book.pick([a,b,c], now + 7200001, 0, 0) is None

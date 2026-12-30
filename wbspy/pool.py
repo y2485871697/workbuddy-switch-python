@@ -125,12 +125,26 @@ class AccountPool:
         self.last_used: dict[tuple[str, str], float] = {}    # balanced 策略权重依据
         self.session_map: dict[str, tuple[tuple[str, str], float]] = {}  # 会话粘性
         self.event_log: Callable[[str], None] | None = None  # 网页日志钩子（webui 接线）
+        self.credit_book = None  # Attached by the Daiyu guest only.
+        self._sample_now = threading.Event()
+        self._trae_renew = threading.Lock()
         self._cursor = 0
         self._lock = threading.Lock()
         self._revive_at: dict[tuple[str, str], float] = {}   # 救命续期节流（60s/账号）
         self._last_refresh: dict[tuple[str, str], float] = {}  # 最近一次续期成功时刻
 
     def _do_refresh(self, doc: Document) -> Document:
+        if self.credit_book is None or doc.channel_id != 'trae':
+            return self._refresh_document(doc)
+        with self._trae_renew:
+            if not self.credit_book.options['auto_renew'] or not _can_refresh(doc):
+                raise ValueError('renewal disabled')
+            current = self.documents[_key(doc)]
+            if current is not doc:
+                return current
+            return self._refresh_document(doc)
+
+    def _refresh_document(self, doc: Document) -> Document:
         """用 refresh_token 换新凭据：请求上游 → 更新文档 → 落盘 → 换入池。
 
         后台续期 worker 与救命续期（_revive）共用；到期时间经 _token_expiry
@@ -138,8 +152,11 @@ class AccountPool:
         """
         from .store import save_account
         auth = self.clients[_key(doc)].refresh()
-        self._last_refresh[_key(doc)] = time.time()   # 续期节流的记录点
         root = doc.raw
+        if doc.channel_id == 'trae' and self.credit_book is not None:
+            if auth['accessToken'] == doc.token and auth.get('expiresAt') == doc.token_expires_at:
+                raise ValueError('no new credential')
+            root = dict(root, traeRenewedAt=int(time.time() * 1000))
         root["auth"] = {**root.get("auth", {}), **auth}
         fresh = Document(
             raw=root, uid=doc.uid,
@@ -149,6 +166,7 @@ class AccountPool:
             token_expires_at=_token_expiry(auth))
         save_account(fresh)
         self.refresh_documents([fresh])
+        self._last_refresh[_key(doc)] = time.time()
         return fresh
 
     def _revive(self, doc: Document) -> bool:
@@ -161,6 +179,8 @@ class AccountPool:
         """
         k = _key(doc)
         if not _can_refresh(doc):
+            return False
+        if doc.channel_id == 'trae' and self.credit_book is not None and not self.credit_book.options['auto_renew']:
             return False
         now = time.time()
         if now - self._revive_at.get(k, 0) < 60:
@@ -339,6 +359,12 @@ class AccountPool:
             save_config(cfg)
         return v
 
+    def credit_key(self, doc):
+        if self.credit_book is not None and doc.channel_id == 'trae':
+            from .store import account_key
+            return 'trae:' + account_key(doc)
+        return doc.uid
+
     def _credits_cache(self) -> dict:
         """「查询余额」落盘的积分缓存（config gateway.credits_cache，热读）。"""
         try:
@@ -429,7 +455,7 @@ class AccountPool:
         known: list[tuple[float, int, Document]] = []      # (积分, 拖拽序, 账号)
         unknown: list[Document] = []
         for i, d in enumerate(ordered):
-            rec = cache.get(d.uid)
+            rec = cache.get(self.credit_key(d))
             total = rec.get("total") if isinstance(rec, dict) else None
             if isinstance(total, (int, float)) and not isinstance(total, bool):
                 known.append((float(total), i, d))
@@ -492,7 +518,7 @@ class AccountPool:
         """
         if "chat" not in doc.capabilities:
             return False                     # 非推理渠道（纯签到号）不适用
-        rec = self._credits_cache().get(doc.uid)
+        rec = self._credits_cache().get(self.credit_key(doc))
         total = rec.get("total") if isinstance(rec, dict) else None
         return isinstance(total, (int, float)) and not isinstance(total, bool) \
             and total <= max(self._credits_floor(), 0.0)
@@ -534,7 +560,13 @@ class AccountPool:
             return None
 
         strategy = self._distribution()
-        if strategy == "priority":
+        preferred = None
+        if lane == 'trae' and self.credit_book is not None and len(candidates) > 1:
+            preferred = self.credit_book.pick(candidates, int(now * 1000), self._credits_floor(),
+                                              self._priority_threshold() if strategy == 'priority' else 0)
+        if preferred is not None:
+            doc = preferred
+        elif strategy == "priority":
             candidates = self._priority_sorted(candidates)
             # 拖拽顺序 + 积分感知：固定优先账号，低于阈值自动降到下一个；
             # 全部低于阈值回退队首（服务不断供），下次「查询余额」后自动恢复
@@ -575,7 +607,7 @@ class AccountPool:
         elif error.code == "upstream_quota":
             self.cooldowns.set(k, model, 1800)       # 额度尽是持久状态：冷却 30 分钟
             try:
-                self.remember_credits(doc.uid, 0)    # 硬闸门：即刻标记积分耗尽
+                self.remember_credits(self.credit_key(doc), 0)    # 硬闸门：即刻标记积分耗尽
             except Exception:
                 pass
         elif error.kind in ("rate", "model", "channel"):
@@ -767,6 +799,9 @@ class AccountPool:
 
     # -- 后台 token 自动刷新 -----------------------------------------------------
 
+    def request_credit_sample(self):
+        self._sample_now.set()
+
     def start_credits_sampler(self, interval_sec: int = 600) -> threading.Thread:
         """余额自动采样线程：每 interval 秒静默查一次各账号余额（只读不耗积分）。
 
@@ -785,12 +820,16 @@ class AccountPool:
                         continue
                     try:
                         cli = self.clients.get(_key(d)) or _client_for(d)
-                        self.remember_credits(d.uid, cli.credits().get("total"))
+                        report = cli.credits()
+                        if self.credit_book is not None:
+                            self.credit_book.record(d, report)
+                        self.remember_credits(self.credit_key(d), report.get("total"))
                     except UpstreamError:
                         pass                      # 凭据失效等，静默下轮再试
                     except Exception:
                         pass
-                stop.wait(max(1, interval_sec - 5))
+                self._sample_now.wait(max(1, interval_sec - 5))
+                self._sample_now.clear()
         stop_ev = threading.Event()
         thread = threading.Thread(target=worker, args=(stop_ev,), daemon=True)
         thread.start()
@@ -811,20 +850,24 @@ class AccountPool:
                     if not _can_refresh(doc):
                         continue             # 渠道未声明 refresh 能力 → 不代为续期
                     exp = doc.token_expires_at
-                    if exp is not None and not isinstance(exp, (int, float)):
-                        continue             # 脏数据（如上游给了字符串到期时间）不代续期
-                    if exp is None and time.time() - self._last_refresh.get(k, 0) < 900:
-                        continue             # 到期时间未知：15 分钟内刚续过就不重复打上游
-                    # 临期阈值 8 分钟（对齐 15 分钟 TTL 的边界）：上游若发 15 分钟
-                    # 短命 token，600s 阈值会在「5 分钟轮询后恰好剩 10 分钟」时
-                    # 每轮必续；480s 留出余量 → 10 分钟续一次，减半打上游频率
-                    if exp and exp > (time.time() + 480) * 1000:
-                        continue                       # 还没临期
+                    if self.credit_book is not None and doc.channel_id == 'trae':
+                        if not self.credit_book.due(doc, int(time.time() * 1000)):
+                            continue
+                    else:
+                        if exp is not None and not isinstance(exp, (int, float)):
+                            continue             # 脏数据（如上游给了字符串到期时间）不代续期
+                        if exp is None and time.time() - self._last_refresh.get(k, 0) < 900:
+                            continue             # 到期时间未知：15 分钟内刚续过就不重复打上游
+                        # 临期阈值 8 分钟（对齐 15 分钟 TTL 的边界）：上游若发 15 分钟
+                        # 短命 token，600s 阈值会在「5 分钟轮询后恰好剩 10 分钟」时
+                        # 每轮必续；480s 留出余量 → 10 分钟续一次，减半打上游频率
+                        if exp and exp > (time.time() + 480) * 1000:
+                            continue                       # 还没临期
                     try:
                         self._do_refresh(doc)          # 共享续期（救命续期同款）
                         self._last_refresh[k] = time.time()
                         left = ""                      # 带上剩余时长：短命 token 一眼可见
-                        if exp:
+                        if isinstance(exp, (int, float)) and exp:
                             left = f"（原有效期剩 {max(0, int((exp / 1000 - time.time()) / 60))} 分钟）"
                         self._emit(f"「{doc.label()}」token 已自动续期{left}")
                     except Exception as exc:

@@ -610,12 +610,52 @@ def credits(token: str, uid: str) -> dict:
         raise UpstreamError(401, "upstream_auth_expired", "TRAE 登录已失效，请重新授权。")
     if not resp.ok:
         raise UpstreamError(502, "upstream_error", f"TRAE 积分暂不可用（HTTP {resp.status_code}）。")
-    summary = resp.json().get("usage_summary") or {}
-    total = summary.get("total_amount")
-    if not isinstance(total, (int, float)):
-        return {"total": 0, "packages": []}
-    remain = max(0, total - float(summary.get("consumed_amount") or 0))
-    return {"total": int(remain), "packages": []}
+    return _usage_report(resp.json(), int(time.time() * 1000))
+
+
+def _usage_report(root, now):
+    # Same CN entitlement scope and quota fallback as TraeUpstream.fetchUsageDetail.
+    from .credit_book import number
+
+    def amount(obj, key):
+        raw = obj.get(key) if isinstance(obj, dict) else None
+        try:
+            value = float(raw) if isinstance(raw, str) else raw
+            return value if number(value) else None
+        except (ValueError, OverflowError):
+            return None
+
+    summary = root.get('usage_summary') or {}
+    total = amount(summary, 'total_amount')
+    spent = amount(summary, 'consumed_amount')
+    if total is None or ('consumed_amount' in summary and spent is None):
+        raise UpstreamError(502, 'upstream_error', 'TRAE 积分明细暂不可用。')
+    packages, counters = [], {}
+    for pack in root.get('user_entitlement_pack_list') or []:
+        if not isinstance(pack, dict):
+            continue
+        base = pack.get('entitlement_base_info') or {}
+        if not isinstance(base, dict) or base.get('available_endpoint', 0) not in (0, '0'):
+            continue
+        extra = base.get('product_extra') or {}
+        extra = extra.get('package_extra') if isinstance(extra, dict) else None
+        size = amount(extra.get('quota'), 'credits_limit') if isinstance(extra, dict) else None
+        size = size or amount(base.get('quota'), 'credits_limit')
+        end = int(amount(base, 'end_time') or 0)
+        if end < 10**12:
+            end *= 1000
+        if not size or end <= now or end >= 253402300800000:
+            continue
+        usage = pack.get('usage') or {}
+        used = amount(usage, 'credits_amount')
+        if used is None and 'credits_amount' in usage:
+            continue
+        used = used or 0
+        counters[str(end)] = counters.get(str(end), 0) + used
+        if size > used:
+            packages.append(dict(expires_at=end, remain=round(size-used, 6), size=size))
+    return dict(total=int(max(0, total - (spent or 0))), packages=packages,
+                counters=counters, consumed=spent)
 
 
 def exchange(refresh: str) -> dict:

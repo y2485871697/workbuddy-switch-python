@@ -730,6 +730,7 @@ class WorkBuddyClient:
         total, expiring = 0, 0
         nearest: float | None = None
         packages: list[dict] = []
+        counters = {}
         for raw in accounts:
             if not isinstance(raw, dict):
                 continue
@@ -739,6 +740,13 @@ class WorkBuddyClient:
             remain = num("CycleCapacityRemain") if monthly else num("CapacityRemain")
             remain = max(0, remain)
             exp_ms = _parse_ms(raw.get("CycleEndTime") if monthly else raw.get("ExpiredTime"))
+            # Meter exhausted packs before filtering them out of the balance UI.
+            # Missing remaining quota is not evidence that the whole pack was spent.
+            left = raw.get("CycleCapacityRemain" if monthly else "CapacityRemain")
+            if (type(left) in (int, float) and 0 <= left <= size and size > 0
+                    and (exp_ms is None or now_ms < exp_ms < 253402300800000)):
+                cycle = str(int(exp_ms or 0))
+                counters[cycle] = counters.get(cycle, 0) + (size - left)
             if not monthly and (remain <= 0 or (exp_ms is not None and exp_ms <= now_ms)):
                 continue                                    # 已用尽 / 已过期的包不展示
             total += remain
@@ -752,7 +760,7 @@ class WorkBuddyClient:
                 "remain": remain, "size": size, "monthly": monthly,
                 **({"expires_at": exp_ms} if not monthly and exp_ms else {}),
             })
-        return {"total": total, "packages": packages, "expiring_soon": expiring,
+        return {"total": total, "packages": packages, "counters": counters, "expiring_soon": expiring,
                 **({"nearest_expiry": nearest} if nearest else {})}
 
     # -- token 续期 ----------------------------------------------------------
